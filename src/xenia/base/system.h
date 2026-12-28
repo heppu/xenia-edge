@@ -11,6 +11,7 @@
 #define XENIA_BASE_SYSTEM_H_
 
 #include <filesystem>
+#include <functional>
 #include <string_view>
 
 #include "xenia/base/platform.h"
@@ -43,6 +44,20 @@ enum class SimpleMessageBoxType {
   Warning,
   Error,
 };
+
+#if XE_PLATFORM_GNU_LINUX
+// Set on the main thread while the windowed app can show native dialogs.
+using SimpleMessageBoxHandler = void (*)(SimpleMessageBoxType type,
+                                         const char* title,
+                                         const char* message);
+void SetSimpleMessageBoxHandler(SimpleMessageBoxHandler handler);
+
+// Only for threads that can safely wait for the UI. Return false if the
+// UI loop has stopped so the caller falls back to stderr and logging.
+using ThreadMessageBoxDispatcher =
+    std::function<bool(SimpleMessageBoxType, std::string_view)>;
+void SetThreadMessageBoxDispatcher(ThreadMessageBoxDispatcher dispatcher);
+#endif
 
 // This is expected to block the caller until the message box is closed.
 void ShowSimpleMessageBox(SimpleMessageBoxType type, std::string_view message);
