@@ -115,6 +115,8 @@ if(WIN32)
     uxtheme
   )
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # Find the adjacent SDL3 build even when the binary leaves its build container.
+  set_property(TARGET xenia-app PROPERTY BUILD_RPATH_USE_ORIGIN ON)
   target_link_libraries(xenia-app PRIVATE
     xenia-hid-keyboard
     X11

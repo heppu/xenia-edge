@@ -1408,7 +1408,7 @@ dword_result_t GetModuleHandleA_entry(lpstring_t module_name) {
   if (XFAILED(error_code)) {
     RtlSetLastNTError_entry(error_code);
 
-    return NULL;
+    return 0;
   }
 
   return (uint32_t)module_ptr;
@@ -1433,7 +1433,7 @@ dword_result_t XapipCreateThread_entry(
   if (XFAILED(error_code)) {
     RtlSetLastNTError_entry(error_code);
 
-    return NULL;
+    return 0;
   }
 
   return (uint32_t)result;
@@ -1545,7 +1545,7 @@ dword_result_t lstrlenW_entry(lpu16string_t string) {
     return (uint32_t)string.value().length();
   }
 
-  return NULL;
+  return 0;
 }
 DECLARE_XAM_EXPORT1(lstrlenW, kNone, kImplemented);
 

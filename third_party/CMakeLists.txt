@@ -1359,6 +1359,10 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Android")
     if(UNIX AND NOT APPLE)
       set(wxUSE_WEBREQUEST_CURL ON CACHE BOOL "" FORCE)
     endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      include(CheckSymbolExists)
+      check_symbol_exists(__GLIBC__ "features.h" XE_HAS_GLIBC)
+    endif()
     add_subdirectory(wxWidgets)
     if(WIN32)
       # Generic file dialog (not built by default on MSW) — used as a Wine
@@ -1396,6 +1400,10 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Android")
           MSVC_RUNTIME_LIBRARY "${CMAKE_MSVC_RUNTIME_LIBRARY}")
       else()
         target_compile_options(${_xe_t} PRIVATE -w)
+      endif()
+      if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT XE_HAS_GLIBC)
+        target_include_directories(${_xe_t} BEFORE PUBLIC
+            "${PROJECT_SOURCE_DIR}/cmake/compat/musl")
       endif()
       # Strip wx's asserts in Release. wx defaults wxDEBUG_LEVEL to 1 in every
       # config; under Ninja Multi-Config we apply the override per-target so

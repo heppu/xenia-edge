@@ -122,6 +122,41 @@ sudo apt-get install build-essential mesa-vulkan-drivers libc++-dev libc++abi-de
 
 In addition, you will need up to date Vulkan libraries and drivers for your hardware, which most distributions have in their standard repositories nowadays.
 
+#### Alpine Linux (x86-64, musl)
+
+These commands build the Linux executable on Alpine 3.25. Install the build
+dependencies as root, then run the remaining commands as a regular user
+from the repository root.
+
+```sh
+apk add build-base linux-headers git python3 cmake ninja clang21 clang21-rtlib \
+  llvm21 lld21 pkgconf perl nasm gcompat gtk+3.0-dev wayland-dev wayland-protocols \
+  libxtst-dev alsa-lib-dev pulseaudio-dev eudev-dev dbus-dev curl-dev lz4-dev \
+  libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+  libxscrnsaver-dev libxkbcommon-dev libxfixes-dev
+```
+
+```sh
+export CC=clang-21 CXX=clang++-21 LDFLAGS=-fuse-ld=lld
+git submodule update --init --depth 1 --jobs 8
+./xb slang
+./xb build --config=release --disable-lto --target xenia-app
+```
+
+The downloaded Slang compiler uses `gcompat` at build time. You can omit
+`gcompat` and `./xb slang` if you set `SLANGC_PATH` to a working host compiler.
+Run `./xb fetchdata` before building to include the optional data bundles.
+
+To run the build on a separate Alpine 3.25 host, install the runtime
+dependencies as root and add the Vulkan driver for your GPU.
+
+```sh
+apk add libcurl gtk+3.0 libstdc++ vulkan-loader
+```
+
+Copy `xenia_edge` and `libSDL3.so.0` from `build/bin/Linux/Release/` into the
+same directory on the host. Use `cp -L` to copy the library behind the symlink.
+
 ### macOS
 
 * macOS 15 or later (the build sets `CMAKE_OSX_DEPLOYMENT_TARGET` to 15.0)

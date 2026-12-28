@@ -27,6 +27,9 @@
 #include <ctime>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <new>
+#include <unordered_map>
 
 #if defined(__GLIBCXX__)
 #include <cxxabi.h>
@@ -216,22 +219,67 @@ void NanoSleepPrecise(int64_t ns) {
 #endif
 }
 
-TlsHandle AllocateTlsHandle() {
-  auto key = static_cast<pthread_key_t>(-1);
-  auto res = pthread_key_create(&key, nullptr);
-  assert_zero(res);
-  assert_true(key != static_cast<pthread_key_t>(-1));
-  return static_cast<TlsHandle>(key);
+// POSIX keys may be reused immediately, and using a deleted key is undefined.
+// Never recycle handles, and hold the lock through each pthread operation so
+// the key can't be deleted between lookup and use.
+struct TlsRegistry {
+  std::mutex mutex;
+  std::unordered_map<TlsHandle, pthread_key_t> keys;
+  TlsHandle next_handle = 0;
+};
+
+static TlsRegistry& GetTlsRegistry() {
+  // Global constructors in other translation units may allocate TLS handles.
+  static TlsRegistry registry;
+  return registry;
 }
 
-bool FreeTlsHandle(TlsHandle handle) { return pthread_key_delete(handle) == 0; }
+TlsHandle AllocateTlsHandle() {
+  auto& registry = GetTlsRegistry();
+  std::lock_guard lock(registry.mutex);
+  if (registry.next_handle == kInvalidTlsHandle) {
+    return kInvalidTlsHandle;
+  }
+  // Allocate the map entry first so allocation failure can't leak a key.
+  try {
+    auto& key = registry.keys[registry.next_handle];
+    if (pthread_key_create(&key, nullptr) != 0) {
+      registry.keys.erase(registry.next_handle);
+      return kInvalidTlsHandle;
+    }
+  } catch (const std::bad_alloc&) {
+    return kInvalidTlsHandle;
+  }
+  return registry.next_handle++;
+}
+
+bool FreeTlsHandle(TlsHandle handle) {
+  auto& registry = GetTlsRegistry();
+  std::lock_guard lock(registry.mutex);
+  auto it = registry.keys.find(handle);
+  if (it == registry.keys.end() || pthread_key_delete(it->second) != 0) {
+    return false;
+  }
+  registry.keys.erase(it);
+  return true;
+}
 
 uintptr_t GetTlsValue(TlsHandle handle) {
-  return reinterpret_cast<uintptr_t>(pthread_getspecific(handle));
+  auto& registry = GetTlsRegistry();
+  std::lock_guard lock(registry.mutex);
+  auto it = registry.keys.find(handle);
+  if (it == registry.keys.end()) {
+    return 0;
+  }
+  return reinterpret_cast<uintptr_t>(pthread_getspecific(it->second));
 }
 
 bool SetTlsValue(TlsHandle handle, uintptr_t value) {
-  return pthread_setspecific(handle, reinterpret_cast<void*>(value)) == 0;
+  auto& registry = GetTlsRegistry();
+  std::lock_guard lock(registry.mutex);
+  auto it = registry.keys.find(handle);
+  return it != registry.keys.end() &&
+         pthread_setspecific(it->second, reinterpret_cast<void*>(value)) == 0;
 }
 
 // Multi-object waits: each signal bumps a generation and notifies this

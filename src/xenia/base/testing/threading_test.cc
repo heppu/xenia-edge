@@ -179,6 +179,37 @@ TEST_CASE("TlsHandle") {
   REQUIRE(threading::FreeTlsHandle(handle));
 }
 
+#if !XE_PLATFORM_WIN32
+// Exercise the registry from a different translation unit before main.
+static const bool tls_initialized_at_startup = [] {
+  auto handle = AllocateTlsHandle();
+  return handle != kInvalidTlsHandle && FreeTlsHandle(handle);
+}();
+
+TEST_CASE("TlsHandle is available during static initialization") {
+  REQUIRE(tls_initialized_at_startup);
+}
+
+TEST_CASE("TlsHandle rejects stale POSIX handles after reallocation") {
+  auto stale = AllocateTlsHandle();
+  REQUIRE(stale != kInvalidTlsHandle);
+  REQUIRE(FreeTlsHandle(stale));
+
+  auto live = AllocateTlsHandle();
+  REQUIRE(live != kInvalidTlsHandle);
+  REQUIRE(live != stale);
+  REQUIRE(SetTlsValue(live, 42));
+  REQUIRE(GetTlsValue(stale) == 0);
+  REQUIRE_FALSE(SetTlsValue(stale, 7));
+  REQUIRE_FALSE(FreeTlsHandle(stale));
+  REQUIRE(GetTlsValue(live) == 42);
+  REQUIRE(FreeTlsHandle(live));
+
+  REQUIRE(GetTlsValue(kInvalidTlsHandle) == 0);
+  REQUIRE_FALSE(SetTlsValue(kInvalidTlsHandle, 7));
+}
+#endif
+
 TEST_CASE("HighResolutionTimer") {
   // The wait time is 500ms with an interval of 50ms
   // Smaller values are not as precise and fail the test
