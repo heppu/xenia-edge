@@ -15,6 +15,7 @@
 #include <wx/wx.h>
 
 #include "xenia/base/platform.h"
+#include "xenia/ui/vulkan/surface_util.h"
 #include "xenia/ui/windowed_app_wx.h"
 
 // XeniaWxApp owns OnInit / OnExit. Cvar/logging init and command-line parsing
@@ -38,16 +39,17 @@ int main(int argc, char** argv) {
     unsetenv("XENIA_WAIT_FOR_PID");
   }
 
-  // Force GTK onto the X11 backend by default — under XWayland the X11 path
-  // is more stable for our render-surface lifecycle than the native Wayland
-  // one. Respect an explicit user override.
-  if (!secure_getenv("GDK_BACKEND")) {
-    setenv("GDK_BACKEND", "x11", 1);
-  }
-
   // Downloads tell curl to leave signals alone, so a write to a socket the
   // other end closed must fail rather than end the process.
   signal(SIGPIPE, SIG_IGN);
+
+  // GTK can find the default Wayland socket even without WAYLAND_DISPLAY.
+  // Select X11 before wxEntry opens a display if Vulkan requires it.
+  const char* display = secure_getenv("DISPLAY");
+  if (display && *display && !secure_getenv("GDK_BACKEND") &&
+      xe::ui::vulkan::VulkanRequiresX11()) {
+    setenv("GDK_BACKEND", "x11", 0);
+  }
 
   xe::ui::g_argc = argc;
   xe::ui::g_argv = argv;

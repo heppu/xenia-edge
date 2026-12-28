@@ -12,6 +12,9 @@
 #include "xenia/base/assert.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
+#if XE_PLATFORM_GNU_LINUX
+#include "xenia/ui/surface_gnulinux.h"
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -518,6 +521,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   uint32_t first_queue_family_graphics_compute = UINT32_MAX;
   uint32_t first_queue_family_sparse_binding = UINT32_MAX;
   uint32_t first_queue_family_transfer = UINT32_MAX;
+#if XE_PLATFORM_GNU_LINUX
+  wl_display* wayland_display =
+      with_swapchain ? GtkSurfaceFactory::GetWaylandDisplay() : nullptr;
+#endif
   bool has_presentation_queue_family = false;
 
   for (uint32_t queue_family_index = 0; queue_family_index < queue_family_count;
@@ -563,6 +570,13 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
           vulkan_instance->extensions().ext_KHR_win32_surface &&
           ifn.vkGetPhysicalDeviceWin32PresentationSupportKHR(
               physical_device, queue_family_index);
+#elif XE_PLATFORM_GNU_LINUX
+      // The loader may advertise Wayland on behalf of a different GPU.
+      queue_family.may_support_presentation =
+          !wayland_display ||
+          (vulkan_instance->extensions().ext_KHR_wayland_surface &&
+           ifn.vkGetPhysicalDeviceWaylandPresentationSupportKHR(
+               physical_device, queue_family_index, wayland_display));
 #else
       queue_family.may_support_presentation = true;
 #endif
@@ -584,6 +598,15 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   }
 
   if (with_swapchain && !has_presentation_queue_family) {
+#if XE_PLATFORM_GNU_LINUX
+    if (wayland_display) {
+      XELOGW(
+          "Vulkan device '{}' cannot present to Wayland. Try another GPU "
+          "or launch with GDK_BACKEND=x11.",
+          properties.deviceName);
+      return nullptr;
+    }
+#endif
     XELOGW(
         "Vulkan device '{}' doesn't provide a queue family that supports "
         "presentation",

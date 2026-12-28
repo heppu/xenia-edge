@@ -7,26 +7,26 @@
  ******************************************************************************
  */
 
-#include <alloca.h>
 #include <dlfcn.h>
-#include <stdlib.h>
+#include <unistd.h>
 
 #include <cstdint>
-#include <cstring>
+#include <cstdio>
 #include <fstream>
 #include <string>
+#include <utility>
 
-#include "xenia/base/assert.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/string.h"
 #include "xenia/base/system.h"
 
 // Forward-declared instead of pulling in <SDL3/SDL.h> — xenia-base must not
 // drag SDL onto its include path, and only the dlsym() cast needs the type.
-// Flags and signature are stable across SDL2/3.
+struct SDL_Window;
 namespace {
-using SDL_ShowSimpleMessageBox_fn = int (*)(uint32_t flags, const char* title,
-                                            const char* message, void* window);
+using SDL_ShowSimpleMessageBox_fn = bool (*)(uint32_t flags, const char* title,
+                                             const char* message,
+                                             SDL_Window* window);
 using SDL_OpenURL_fn = bool (*)(const char* url);
 using SDL_GetError_fn = const char* (*)();
 constexpr uint32_t kSDL_MessageBoxError = 0x00000010;
@@ -47,6 +47,9 @@ void* LoadSDL3Library() {
 }
 
 namespace {
+SimpleMessageBoxHandler message_box_handler = nullptr;
+thread_local ThreadMessageBoxDispatcher message_box_dispatcher;
+
 // Goes through the desktop portal or xdg-open, never a shell.
 void OpenUrl(const std::string& url) {
   void* libsdl = LoadSDL3Library();
@@ -75,42 +78,62 @@ void LaunchFileExplorer(const std::filesystem::path& path) {
   OpenUrl(std::filesystem::absolute(path, ec).string());
 }
 
+void SetSimpleMessageBoxHandler(SimpleMessageBoxHandler handler) {
+  message_box_handler = handler;
+}
+
+void SetThreadMessageBoxDispatcher(ThreadMessageBoxDispatcher dispatcher) {
+  message_box_dispatcher = std::move(dispatcher);
+}
+
 void ShowSimpleMessageBox(SimpleMessageBoxType type, std::string_view message) {
   if (SkipSimpleMessageBox(type, message)) {
     return;
   }
-  void* libsdl = LoadSDL3Library();
-  assert_not_null(libsdl);
-  if (libsdl) {
-    auto pSDL_ShowSimpleMessageBox =
-        reinterpret_cast<SDL_ShowSimpleMessageBox_fn>(
-            dlsym(libsdl, "SDL_ShowSimpleMessageBox"));
-    assert_not_null(pSDL_ShowSimpleMessageBox);
-    if (pSDL_ShowSimpleMessageBox) {
-      uint32_t flags;
-      const char* title;
-      char* message_copy = reinterpret_cast<char*>(alloca(message.size() + 1));
-      std::memcpy(message_copy, message.data(), message.size());
-      message_copy[message.size()] = '\0';
+  uint32_t flags;
+  const char* title;
+  switch (type) {
+    default:
+    case SimpleMessageBoxType::Help:
+      title = "Xenia Help";
+      flags = kSDL_MessageBoxInformation;
+      break;
+    case SimpleMessageBoxType::Warning:
+      title = "Xenia Warning";
+      flags = kSDL_MessageBoxWarning;
+      break;
+    case SimpleMessageBoxType::Error:
+      title = "Xenia Error";
+      flags = kSDL_MessageBoxError;
+      break;
+  }
 
-      switch (type) {
-        default:
-        case SimpleMessageBoxType::Help:
-          title = "Xenia Help";
-          flags = kSDL_MessageBoxInformation;
-          break;
-        case SimpleMessageBoxType::Warning:
-          title = "Xenia Warning";
-          flags = kSDL_MessageBoxWarning;
-          break;
-        case SimpleMessageBoxType::Error:
-          title = "Xenia Error";
-          flags = kSDL_MessageBoxError;
-          break;
-      }
-      pSDL_ShowSimpleMessageBox(flags, title, message_copy, NULL);
+  // Both wx and SDL require the main thread. Only workers that explicitly
+  // opt in can wait for it to process a dialog request.
+  const std::string text(message);
+  if (gettid() == getpid()) {
+    // The windowed app can show a dialog even on Wayland without Zenity.
+    if (message_box_handler) {
+      message_box_handler(type, title, text.c_str());
+      return;
     }
-    dlclose(libsdl);
+    if (void* libsdl = LoadSDL3Library()) {
+      auto show = reinterpret_cast<SDL_ShowSimpleMessageBox_fn>(
+          dlsym(libsdl, "SDL_ShowSimpleMessageBox"));
+      bool shown = show && show(flags, title, text.c_str(), nullptr);
+      dlclose(libsdl);
+      if (shown) {
+        return;
+      }
+    }
+  } else if (message_box_dispatcher && message_box_dispatcher(type, message)) {
+    return;
+  }
+
+  // Startup errors can precede logging initialization.
+  std::fprintf(stderr, "%s: %s\n", title, text.c_str());
+  if (!IsLogWriterThread()) {
+    XELOGE("{}: {}", title, message);
   }
 }
 

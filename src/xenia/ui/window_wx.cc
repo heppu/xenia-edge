@@ -98,6 +98,13 @@ class WxWindow::RenderPanel : public wxWindow {
 
 wxWindow* WxWindow::render_target() const { return render_panel_; }
 
+wxSize WxWindow::MeasureRenderSize() {
+#if XE_PLATFORM_LINUX
+  render_scale_ = gtk_widget_get_scale_factor(render_target()->GetHandle());
+#endif
+  return render_target()->GetClientSize() * render_scale_;
+}
+
 void WxWindow::DropStartupCoverIfPresent() {
   if (startup_cover_) {
     startup_cover_->Destroy();
@@ -402,7 +409,7 @@ bool WxWindow::OpenImpl() {
     render_target()->SetFocus();
   }
 
-  wxSize client_size = render_target()->GetClientSize();
+  const wxSize client_size = MeasureRenderSize();
   WindowDestructionReceiver destruction_receiver(this);
   OnActualSizeUpdate(client_size.GetWidth(), client_size.GetHeight(),
                      destruction_receiver);
@@ -528,6 +535,7 @@ bool WxWindow::GetMousePosition(int32_t& x, int32_t& y) const {
       position.y >= size.GetHeight()) {
     return false;
   }
+  position *= render_scale_;
   x = position.x;
   y = position.y;
   return true;
@@ -578,6 +586,11 @@ std::unique_ptr<Surface> WxWindow::CreateSurfaceImpl(
     return std::make_unique<Win32HwndSurface>(hinstance, hwnd);
   }
 #elif XE_PLATFORM_LINUX
+  // A permanently hidden window never receives Wayland frame callbacks.
+  // Keep the guest renderer running without a FIFO swapchain waiting on them.
+  if (cvars::disable_ui) {
+    return nullptr;
+  }
   if (auto surface = gtk_surface_factory_.Create(render_panel_->GetHandle(),
                                                  allowed_types)) {
     DropStartupCoverIfPresent();
@@ -657,23 +670,42 @@ void WxWindow::OnFrameSize(wxSizeEvent& event) {
   if (startup_cover_) {
     startup_cover_->SetSize(size);
   }
-#if XE_PLATFORM_LINUX
-  gtk_surface_factory_.OnResize(render_panel_->GetHandle());
+#if !XE_PLATFORM_LINUX
+  pending_resize_size_ = size;
 #endif
   // Coalesce presenter resizes — a drag at compositor frame rate fires
   // wxEVT_SIZE per pixel, and one swapchain rebuild per event has tripped
   // VK_ERROR_DEVICE_LOST under stress.
-  pending_resize_size_ = size;
   resize_debounce_timer_.StartOnce(50);
 }
 
 void WxWindow::OnResizeDebounceTimer(wxTimerEvent& event) {
+#if XE_PLATFORM_LINUX
+  // GTK reports logical units. Sample the scale after the resize settles,
+  // including when the window moves between differently scaled outputs.
+  gtk_surface_factory_.OnResize(render_panel_->GetHandle());
+  const wxSize client_size = MeasureRenderSize();
+#else
+  const wxSize client_size = pending_resize_size_;
+#endif
   WindowDestructionReceiver destruction_receiver(this);
-  OnActualSizeUpdate(pending_resize_size_.GetWidth(),
-                     pending_resize_size_.GetHeight(), destruction_receiver);
+  if (OnActualSizeUpdate(client_size.GetWidth(), client_size.GetHeight(),
+                         destruction_receiver)) {
+    return;
+  }
+#if XE_PLATFORM_LINUX
+  // Fullscreen can keep the same physical size across a scale change.
+  // Notify the presenter so it can rebuild the swapchain at the new scale.
+  if (HasSurface() && gtk_surface_factory_.HasPendingWaylandScale()) {
+    presenter()->OnSurfaceResizeFromUIThread();
+  }
+#endif
 }
 
 void WxWindow::OnFrameDpiChanged(wxDPIChangedEvent& event) {
+#if XE_PLATFORM_LINUX
+  resize_debounce_timer_.StartOnce(50);
+#endif
   wxSize new_dpi = event.GetNewDPI();
   if (new_dpi.GetWidth() > 0) {
     dpi_ = static_cast<uint32_t>(new_dpi.GetWidth());
@@ -807,22 +839,22 @@ static MouseEvent::Button WxMouseButtonToXenia(const wxMouseEvent& event) {
 }
 
 void WxWindow::OnPanelMouseDown(wxMouseEvent& event) {
-  MouseEvent mouse_event(this, WxMouseButtonToXenia(event), event.GetX(),
-                         event.GetY());
+  const wxPoint pos = event.GetPosition() * render_scale_;
+  MouseEvent mouse_event(this, WxMouseButtonToXenia(event), pos.x, pos.y);
   WindowDestructionReceiver destruction_receiver(this);
   OnMouseDown(mouse_event, destruction_receiver);
 }
 
 void WxWindow::OnPanelMouseUp(wxMouseEvent& event) {
-  MouseEvent mouse_event(this, WxMouseButtonToXenia(event), event.GetX(),
-                         event.GetY());
+  const wxPoint pos = event.GetPosition() * render_scale_;
+  MouseEvent mouse_event(this, WxMouseButtonToXenia(event), pos.x, pos.y);
   WindowDestructionReceiver destruction_receiver(this);
   OnMouseUp(mouse_event, destruction_receiver);
 }
 
 void WxWindow::OnPanelMouseMove(wxMouseEvent& event) {
-  MouseEvent mouse_event(this, MouseEvent::Button::kNone, event.GetX(),
-                         event.GetY());
+  const wxPoint pos = event.GetPosition() * render_scale_;
+  MouseEvent mouse_event(this, MouseEvent::Button::kNone, pos.x, pos.y);
   WindowDestructionReceiver destruction_receiver(this);
   OnMouseMove(mouse_event, destruction_receiver);
   if (destruction_receiver.IsWindowDestroyed()) {
@@ -838,8 +870,8 @@ void WxWindow::OnPanelMouseMove(wxMouseEvent& event) {
 
 void WxWindow::OnPanelMouseWheel(wxMouseEvent& event) {
   int delta = event.GetWheelRotation();
-  MouseEvent mouse_event(this, MouseEvent::Button::kNone, event.GetX(),
-                         event.GetY(), 0, delta);
+  const wxPoint pos = event.GetPosition() * render_scale_;
+  MouseEvent mouse_event(this, MouseEvent::Button::kNone, pos.x, pos.y, 0, delta);
   WindowDestructionReceiver destruction_receiver(this);
   OnMouseWheel(mouse_event, destruction_receiver);
 }
@@ -850,8 +882,8 @@ void WxWindow::OnPanelPaint(wxPaintEvent& event) {
 }
 
 void WxWindow::OnPanelDoubleClick(wxMouseEvent& event) {
-  MouseEvent mouse_event(this, MouseEvent::Button::kLeft, event.GetX(),
-                         event.GetY());
+  const wxPoint pos = event.GetPosition() * render_scale_;
+  MouseEvent mouse_event(this, MouseEvent::Button::kLeft, pos.x, pos.y);
   WindowDestructionReceiver destruction_receiver(this);
   OnMouseDoubleClick(mouse_event, destruction_receiver);
   if (destruction_receiver.IsWindowDestroyed() || mouse_event.is_handled() ||

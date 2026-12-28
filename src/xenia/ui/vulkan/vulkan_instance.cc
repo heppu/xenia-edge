@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -21,6 +22,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
 #include "xenia/ui/redist_installer_wx.h"
+#include "xenia/ui/vulkan/surface_util.h"
 #include "xenia/ui/vulkan/vulkan_presenter.h"
 
 #if XE_PLATFORM_LINUX
@@ -48,6 +50,54 @@ DEFINE_bool(
 namespace xe {
 namespace ui {
 namespace vulkan {
+
+static VkResult EnumerateInstanceExtensions(
+    PFN_vkEnumerateInstanceExtensionProperties enumerate,
+    const char* layer_name, std::vector<VkExtensionProperties>& extensions) {
+  // The list can change between the count and data queries.
+  uint32_t count;
+  VkResult result;
+  do {
+    count = 0;
+    result = enumerate(layer_name, &count, nullptr);
+    if (result == VK_SUCCESS && count) {
+      extensions.resize(count);
+      result = enumerate(layer_name, &count, extensions.data());
+    }
+  } while (result == VK_INCOMPLETE);
+  extensions.resize(result == VK_SUCCESS ? count : 0);
+  return result;
+}
+
+#if XE_PLATFORM_GNU_LINUX
+bool VulkanRequiresX11() {
+  // Leave GTK's default alone on errors. Normal instance creation reports
+  // loader failures once logging is initialized.
+  std::unique_ptr<void, decltype(&dlclose)> loader(
+      dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL), dlclose);
+  if (!loader) {
+    return false;
+  }
+  auto enumerate = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+      dlsym(loader.get(), "vkEnumerateInstanceExtensionProperties"));
+  std::vector<VkExtensionProperties> extensions;
+  if (!enumerate || EnumerateInstanceExtensions(enumerate, nullptr,
+                                                extensions) != VK_SUCCESS) {
+    return false;
+  }
+  bool has_xcb = false;
+  for (const auto& extension : extensions) {
+    std::string_view name(extension.extensionName);
+    if (name == VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME) {
+      return false;
+    }
+    if (name == VK_KHR_XCB_SURFACE_EXTENSION_NAME) {
+      has_xcb = true;
+    }
+  }
+  return has_xcb;
+}
+#endif
 
 std::unique_ptr<VulkanInstance> VulkanInstance::Create(
     const bool with_surface, const int validation_level) {
@@ -206,34 +256,13 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
   std::vector<const char*> enabled_extensions;
 
   std::vector<VkExtensionProperties> supported_implementation_extensions;
-  while (true) {
-    uint32_t supported_implementation_extension_count = 0;
-    const VkResult get_supported_implementation_extension_count_result =
-        ifn.vkEnumerateInstanceExtensionProperties(
-            nullptr, &supported_implementation_extension_count, nullptr);
-    if (get_supported_implementation_extension_count_result != VK_SUCCESS &&
-        get_supported_implementation_extension_count_result != VK_INCOMPLETE) {
-      XELOGW("Failed to get the Vulkan instance extension count");
-      return nullptr;
-    }
-    if (supported_implementation_extension_count) {
-      supported_implementation_extensions.resize(
-          supported_implementation_extension_count);
-      const VkResult get_supported_implementation_extensions_result =
-          ifn.vkEnumerateInstanceExtensionProperties(
-              nullptr, &supported_implementation_extension_count,
-              supported_implementation_extensions.data());
-      if (get_supported_implementation_extensions_result == VK_INCOMPLETE) {
-        continue;
-      }
-      if (get_supported_implementation_extensions_result != VK_SUCCESS) {
-        XELOGW("Failed to get the Vulkan instance extensions");
-        return nullptr;
-      }
-    }
-    supported_implementation_extensions.resize(
-        supported_implementation_extension_count);
-    break;
+  const VkResult extensions_result =
+      EnumerateInstanceExtensions(ifn.vkEnumerateInstanceExtensionProperties,
+                                  nullptr, supported_implementation_extensions);
+  if (extensions_result != VK_SUCCESS) {
+    XELOGW("Failed to get the Vulkan instance extensions: {}",
+           vk::to_string(vk::Result(extensions_result)));
+    return nullptr;
   }
 
   for (const VkExtensionProperties& supported_extension :
@@ -317,39 +346,10 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
           continue;
         }
 
-        bool got_layer_extensions = true;
-        // "Because the list of available layers may change externally between
-        // calls to vkEnumerateInstanceExtensionProperties, two calls may
-        // retrieve different results if a pLayerName is available in one call
-        // but not in another."
-        while (true) {
-          uint32_t supported_layer_extension_count = 0;
-          const VkResult get_supported_layer_extension_count_result =
-              ifn.vkEnumerateInstanceExtensionProperties(
-                  nullptr, &supported_layer_extension_count, nullptr);
-          if (get_supported_layer_extension_count_result != VK_SUCCESS &&
-              get_supported_layer_extension_count_result != VK_INCOMPLETE) {
-            got_layer_extensions = false;
-            break;
-          }
-          if (supported_layer_extension_count) {
-            supported_layer_extensions.resize(supported_layer_extension_count);
-            const VkResult get_supported_layer_extensions_result =
-                ifn.vkEnumerateInstanceExtensionProperties(
-                    available_layer.layerName, &supported_layer_extension_count,
-                    supported_layer_extensions.data());
-            if (get_supported_layer_extensions_result == VK_INCOMPLETE) {
-              continue;
-            }
-            if (get_supported_layer_extensions_result != VK_SUCCESS) {
-              got_layer_extensions = false;
-              break;
-            }
-          }
-          supported_layer_extensions.resize(supported_layer_extension_count);
-          break;
-        }
-        if (!got_layer_extensions) {
+        if (EnumerateInstanceExtensions(
+                ifn.vkEnumerateInstanceExtensionProperties,
+                available_layer.layerName,
+                supported_layer_extensions) != VK_SUCCESS) {
           // The layer was possibly removed.
           continue;
         }

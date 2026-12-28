@@ -44,33 +44,59 @@ XcbWindowSurface::~XcbWindowSurface() {
 
 bool WaylandWindowSurface::GetSizeImpl(uint32_t& width_out,
                                        uint32_t& height_out) const {
-  // Return the size provided during construction/updates
   width_out = width_;
   height_out = height_;
   return width_ > 0 && height_ > 0;
 }
 
+void WaylandWindowSurface::ApplyBufferScale(int buffer_scale) {
+#ifdef GDK_WINDOWING_WAYLAND
+  // Vulkan may have reduced the buffer scale to fit the GPU limits.
+  wl_surface_set_buffer_scale(surface_, buffer_scale);
+  presented_widget_scale_ = scale_;
+#else
+  (void)buffer_scale;
+#endif
+}
+
 WaylandWindowSurface::~WaylandWindowSurface() {
   if (factory_) {
-    factory_->set_wayland_surface(nullptr);
+    factory_->ResetWaylandSurface();
   }
 }
 
-GtkSurfaceFactory::~GtkSurfaceFactory() {
+void GtkSurfaceFactory::InitializeDisplay() {
+#ifdef GDK_WINDOWING_WAYLAND
+  GdkDisplay* display = gdk_display_get_default();
+  if (display && GDK_IS_WAYLAND_DISPLAY(display)) {
+    wayland_display_ = gdk_wayland_display_get_wl_display(display);
+  }
+#endif
+}
+
+GtkSurfaceFactory::~GtkSurfaceFactory() { ResetWaylandSurface(); }
+
+void GtkSurfaceFactory::ResetWaylandSurface() {
 #ifdef GDK_WINDOWING_WAYLAND
   if (size_allocate_handler_id_ && size_allocate_widget_) {
     g_signal_handler_disconnect(static_cast<GtkWidget*>(size_allocate_widget_),
                                 size_allocate_handler_id_);
+    g_object_remove_weak_pointer(G_OBJECT(size_allocate_widget_),
+                                 &size_allocate_widget_);
   }
+  size_allocate_handler_id_ = 0;
+  size_allocate_widget_ = nullptr;
   if (wayland_surface_) {
     wayland_surface_->set_factory(nullptr);
     wayland_surface_ = nullptr;
   }
   if (wl_render_subsurface_) {
     wl_subsurface_destroy(wl_render_subsurface_);
+    wl_render_subsurface_ = nullptr;
   }
   if (wl_render_surface_) {
     wl_surface_destroy(wl_render_surface_);
+    wl_render_surface_ = nullptr;
   }
 #endif
 }
@@ -149,7 +175,9 @@ std::unique_ptr<Surface> GtkSurfaceFactory::Create(
     gtk_widget_translate_coordinates(widget, toplevel_widget, 0, 0, &sub_x,
                                      &sub_y);
     wl_subsurface_set_position(sub, sub_x, sub_y);
-    wl_surface_commit(parent_surf);
+    // GDK owns the parent surface. Committing it directly can release a
+    // Cairo buffer while GTK is still painting the library.
+    gtk_widget_queue_draw(toplevel_widget);
 
     wl_render_surface_ = child_surf;
     wl_render_subsurface_ = sub;
@@ -160,13 +188,16 @@ std::unique_ptr<Surface> GtkSurfaceFactory::Create(
         }),
         this);
     size_allocate_widget_ = widget;
+    g_object_add_weak_pointer(G_OBJECT(widget), &size_allocate_widget_);
 
     GtkAllocation alloc;
     gtk_widget_get_allocation(widget, &alloc);
-    int scale = gdk_window_get_scale_factor(parent_gdk);
+    // A subsurface does not inherit the parent's buffer scale. Vulkan
+    // presents physical pixels, but subsurface bounds are logical units.
+    int scale = gtk_widget_get_scale_factor(widget);
     auto surface = std::make_unique<WaylandWindowSurface>(
         wl_dpy, child_surf, uint32_t(alloc.width * scale),
-        uint32_t(alloc.height * scale));
+        uint32_t(alloc.height * scale), scale);
     wayland_surface_ = surface.get();
     surface->set_factory(this);
     return surface;
@@ -210,22 +241,16 @@ void GtkSurfaceFactory::OnResize(void* gtk_widget_ptr) {
   int sub_x = 0, sub_y = 0;
   gtk_widget_translate_coordinates(widget, toplevel, 0, 0, &sub_x, &sub_y);
   wl_subsurface_set_position(wl_render_subsurface_, sub_x, sub_y);
-  GdkWindow* parent_gdk = gtk_widget_get_window(toplevel);
   if (wayland_surface_) {
     GtkAllocation alloc;
     gtk_widget_get_allocation(widget, &alloc);
-    int scale = parent_gdk ? gdk_window_get_scale_factor(parent_gdk) : 1;
+    int scale = gtk_widget_get_scale_factor(widget);
+    wayland_surface_->set_scale(scale);
     wayland_surface_->SetSize(uint32_t(alloc.width * scale),
                               uint32_t(alloc.height * scale));
   }
-  // wl_subsurface position is double-buffered: must commit the parent for
-  // the new position to take effect.
-  if (parent_gdk) {
-    if (wl_surface* parent_surf =
-            gdk_wayland_window_get_wl_surface(parent_gdk)) {
-      wl_surface_commit(parent_surf);
-    }
-  }
+  // The pending position takes effect on GTK's next parent commit.
+  gtk_widget_queue_draw(toplevel);
 #else
   (void)gtk_widget_ptr;
 #endif

@@ -26,6 +26,10 @@
 #endif
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
+#include "xenia/base/system.h"
+#if XE_PLATFORM_GNU_LINUX
+#include "xenia/ui/surface_gnulinux.h"
+#endif
 #include "xenia/ui/windowed_app.h"
 #include "xenia/ui/windowed_app_context_wx.h"
 
@@ -34,6 +38,8 @@
 
 #if XE_PLATFORM_WIN32
 DECLARE_bool(enable_console);
+#elif XE_PLATFORM_GNU_LINUX
+DECLARE_bool(disable_ui);
 #endif
 
 namespace xe {
@@ -89,6 +95,18 @@ bool XeniaWxApp::OnInit() {
   // parsing below, after the WindowedApp is constructed and can supply its
   // positional options.
 
+#if XE_PLATFORM_GNU_LINUX
+  SetSimpleMessageBoxHandler(
+      [](SimpleMessageBoxType type, const char* title, const char* message) {
+        const long icon = type == SimpleMessageBoxType::Error ? wxICON_ERROR
+                          : type == SimpleMessageBoxType::Warning
+                              ? wxICON_WARNING
+                              : wxICON_INFORMATION;
+        wxMessageBox(wxString::FromUTF8(message), wxString::FromUTF8(title),
+                     wxOK | icon);
+      });
+#endif
+
   app_context_ = std::make_unique<WxWindowedAppContext>();
   app_ = GetWindowedAppCreator()(*app_context_);
 
@@ -139,6 +157,10 @@ bool XeniaWxApp::OnInit() {
 #if XE_PLATFORM_WIN32
   // Opt into UXTheme dark mode when the system is in dark theme.
   MSWEnableDarkMode();
+#elif XE_PLATFORM_GNU_LINUX
+  if (!cvars::disable_ui) {
+    GtkSurfaceFactory::InitializeDisplay();
+  }
 #endif
 
   // Don't popup dialog boxes for wx warnings (e.g. libpng iCCP profile
@@ -156,6 +178,9 @@ bool XeniaWxApp::OnInit() {
   SetVendorName(wxString::FromUTF8(app_->GetName()));
 
   if (!app_->OnInitialize()) {
+#if XE_PLATFORM_GNU_LINUX
+    SetSimpleMessageBoxHandler(nullptr);
+#endif
     return false;
   }
 
@@ -172,6 +197,9 @@ int XeniaWxApp::OnExit() {
     app_.reset();
   }
   app_context_.reset();
+#if XE_PLATFORM_GNU_LINUX
+  SetSimpleMessageBoxHandler(nullptr);
+#endif
 
 #if XE_PLATFORM_WIN32
   xe::ShutdownWin32App();

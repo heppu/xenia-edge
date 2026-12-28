@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -24,6 +25,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
 #include "xenia/base/profiling.h"
+#include "xenia/base/system.h"
 #include "xenia/base/threading.h"
 #include "xenia/config.h"
 #include "xenia/emulator.h"
@@ -321,6 +323,7 @@ class EmulatorApp final : public xe::ui::WindowedApp {
       ui::Window* window);
 
   void EmulatorThread();
+  bool InitializeEmulator();
   void ShutdownEmulatorThreadFromUIThread();
 
   // What the emulator downloads through, for one thread at a time.
@@ -589,6 +592,42 @@ void EmulatorApp::EmulatorThread() {
     return;
   }
 
+#if XE_PLATFORM_GNU_LINUX
+  // Setup and the initial launch can fail deep inside a backend. This thread
+  // can wait for the UI during startup, but not while driving emulation.
+  xe::SetThreadMessageBoxDispatcher(
+      [&context = app_context()](SimpleMessageBoxType type,
+                                 std::string_view message) {
+        bool shown = false;
+        context.CallInUIThreadSynchronous([&] {
+          // Pending callbacks also run when the UI queue is drained on quit.
+          if (!context.HasQuitFromUIThread()) {
+            xe::ShowSimpleMessageBox(type, message);
+            shown = true;
+          }
+        });
+        return shown;
+      });
+#endif
+  const bool initialized = InitializeEmulator();
+#if XE_PLATFORM_GNU_LINUX
+  xe::SetThreadMessageBoxDispatcher(nullptr);
+#endif
+  if (!initialized) {
+    return;
+  }
+
+  // Now, we're going to use this thread to drive events related to emulation.
+  while (!emulator_thread_quit_requested_.load(std::memory_order_relaxed)) {
+    xe::threading::Wait(emulator_thread_event_.get());
+    emulator_->WaitUntilExit();
+    if (xe::IsUnattended()) {
+      xe::ExitUnattended(EXIT_SUCCESS, "title exited");
+    }
+  }
+}
+
+bool EmulatorApp::InitializeEmulator() {
   // Setup is bare-essentials only (memory/cpu/kernel/vfs/input shell). The
   // factories are stored for SetupSubsystems, which runs at first title
   // launch — after per-game cvar overrides have been applied.
@@ -596,9 +635,13 @@ void EmulatorApp::EmulatorThread() {
       emulator_window_->window(), emulator_window_->imgui_drawer(), true,
       CreateAudioSystem, CreateGraphicsSystem, CreateInputDrivers);
   if (XFAILED(result)) {
+#if XE_PLATFORM_GNU_LINUX
+    xe::FatalError(fmt::format("Failed to setup emulator: {:08X}", result));
+#else
     XELOGE("Failed to setup emulator: {:08X}", result);
     app_context().RequestDeferredQuit();
-    return;
+    return false;
+#endif
   }
 
   emulator_->MountStandardDrives();
@@ -679,7 +722,7 @@ void EmulatorApp::EmulatorThread() {
 
   // Set up launch data BEFORE LaunchPath — LaunchPath starts the game thread,
   // and the game may query XamLoaderGetLaunchData during early init.
-  // Unowned, this frame outlives every relaunch.
+  // Don't retain the module across a relaunch.
   auto* xam = emulator_->kernel_state()
                   ->GetKernelModule<kernel::xam::XamModule>("xam.xex")
                   .get();
@@ -724,8 +767,6 @@ void EmulatorApp::EmulatorThread() {
     config::LoadGameConfigForFile(GameConfigFile(abs_path));
     if (XFAILED(result = emulator_->SetupSubsystems())) {
       xe::FatalError(fmt::format("Failed to setup subsystems: {:08X}", result));
-      app_context().RequestDeferredQuit();
-      return;
     }
     // Surface/swap chain must exist before the game thread starts presenting.
     app_context().CallInUIThreadSynchronous(
@@ -741,23 +782,13 @@ void EmulatorApp::EmulatorThread() {
       app_context().CallInUIThreadSynchronous(
           [this, &file]() { emulator_window_->ShowMissingXeFuFile(file); });
       app_context().RequestDeferredQuit();
-      return;
+      return false;
     }
     if (XFAILED(result)) {
       xe::FatalError(fmt::format("Failed to launch target: {:08X}", result));
-      app_context().RequestDeferredQuit();
-      return;
     }
   }
-
-  // Now, we're going to use this thread to drive events related to emulation.
-  while (!emulator_thread_quit_requested_.load(std::memory_order_relaxed)) {
-    xe::threading::Wait(emulator_thread_event_.get());
-    emulator_->WaitUntilExit();
-    if (xe::IsUnattended()) {
-      xe::ExitUnattended(EXIT_SUCCESS, "title exited");
-    }
-  }
+  return true;
 }
 
 void EmulatorApp::ShutdownEmulatorThreadFromUIThread() {

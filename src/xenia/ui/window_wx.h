@@ -126,6 +126,7 @@ class WxWindow : public Window {
   void DropStartupCoverIfPresent();
 
   wxWindow* render_target() const;
+  wxSize MeasureRenderSize();
 
   wxFrame* frame_ = nullptr;
   // Child of frame_ holding the render surface; mouse/key/paint events
@@ -139,7 +140,11 @@ class WxWindow : public Window {
   wxTimer cursor_auto_hide_timer_;
   wxTimer resize_debounce_timer_;
   wxTimer paint_delay_timer_;
+  // Keep mouse coordinates in the same units as the last reported size.
+  int render_scale_ = 1;
+#if !XE_PLATFORM_LINUX
   wxSize pending_resize_size_;
+#endif
   bool cursor_currently_auto_hidden_ = false;
   bool menu_open_ = false;
   std::unordered_set<VirtualKey> keys_down_;

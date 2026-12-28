@@ -16,6 +16,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/platform.h"
+#include "xenia/ui/vulkan/surface_util.h"
 #include "xenia/ui/vulkan/vulkan_util.h"
 
 #if XE_PLATFORM_ANDROID
@@ -537,6 +538,14 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
 
+  uint32_t wayland_scale = 0;
+#if XE_PLATFORM_GNU_LINUX
+  WaylandWindowSurface* wayland_surface = nullptr;
+  if (new_surface.GetType() == Surface::kTypeIndex_WaylandWindow) {
+    wayland_surface = static_cast<WaylandWindowSurface*>(&new_surface);
+    wayland_scale = wayland_surface->scale();
+  }
+#endif
   VkFormat new_swapchain_format;
 
   // ConnectOrReconnectToSurfaceFromUIThread may be called only for the
@@ -564,9 +573,10 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
     bool surface_unusable;
     paint_context_.swapchain = PaintContext::CreateSwapchainForVulkanSurface(
         vulkan_device_, paint_context_.vulkan_surface, new_surface_width,
-        new_surface_height, old_swapchain, paint_context_.present_queue_family,
-        new_swapchain_format, paint_context_.swapchain_extent,
-        paint_context_.swapchain_is_fifo, surface_unusable);
+        new_surface_height, wayland_scale, old_swapchain,
+        paint_context_.present_queue_family, new_swapchain_format,
+        paint_context_.swapchain_extent, paint_context_.swapchain_is_fifo,
+        surface_unusable);
     // Destroy the old swapchain that may be retired now.
     if (old_swapchain != VK_NULL_HANDLE) {
       dfn.vkDestroySwapchainKHR(device, old_swapchain, nullptr);
@@ -696,9 +706,10 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
     bool surface_unusable;
     paint_context_.swapchain = PaintContext::CreateSwapchainForVulkanSurface(
         vulkan_device_, paint_context_.vulkan_surface, new_surface_width,
-        new_surface_height, VK_NULL_HANDLE, paint_context_.present_queue_family,
-        new_swapchain_format, paint_context_.swapchain_extent,
-        paint_context_.swapchain_is_fifo, surface_unusable);
+        new_surface_height, wayland_scale, VK_NULL_HANDLE,
+        paint_context_.present_queue_family, new_swapchain_format,
+        paint_context_.swapchain_extent, paint_context_.swapchain_is_fifo,
+        surface_unusable);
     if (paint_context_.swapchain == VK_NULL_HANDLE) {
       // Failed to create the swapchain for the new Vulkan surface - destroy the
       // Vulkan surface.
@@ -898,6 +909,13 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
         present_semaphore);
   }
 
+#if XE_PLATFORM_GNU_LINUX
+  // Old buffers may still be presented during the resize debounce. Change
+  // scale only once the replacement swapchain is ready to present.
+  if (wayland_surface) {
+    wayland_surface->ApplyBufferScale(wayland_scale);
+  }
+#endif
   is_vsync_implicit_out = paint_context_.swapchain_is_fifo;
   return SurfacePaintConnectResult::kSuccess;
 }
@@ -975,7 +993,7 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
 
 VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
     const VulkanDevice* vulkan_device, VkSurfaceKHR surface, uint32_t width,
-    uint32_t height, VkSwapchainKHR old_swapchain,
+    uint32_t height, uint32_t& wayland_scale, VkSwapchainKHR old_swapchain,
     uint32_t& present_queue_family_out, VkFormat& image_format_out,
     VkExtent2D& image_extent_out, bool& is_fifo_out,
     bool& ui_surface_unusable_out) {
@@ -987,45 +1005,8 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   const VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
 
-  // Get surface capabilities.
-  VkSurfaceCapabilitiesKHR surface_capabilities;
-  if (ifn.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
-          physical_device, surface, &surface_capabilities) != VK_SUCCESS) {
-    XELOGE("VulkanPresenter: Failed to get Vulkan surface capabilities");
-    // Some strange error, try again later.
-    return VK_NULL_HANDLE;
-  }
-
-  // First, check if the surface is not zero-area because in this case, the rest
-  // of the fields in theory may not be informative as the surface doesn't need
-  // to go to presentation anyway, thus there's no need to return real
-  // information, and ui_surface_unusable_out (from which it may not be possible
-  // to recover on certain platforms at all) may be set to true spuriously if
-  // any checks set it to true. VkSurfaceKHR may have zero-area bounds in some
-  // window state cases on Windows, for example. Also clamp the requested size
-  // to the maximum supported by the physical device as long as minImageExtent
-  // in the instance's WSI allows that (if not, there's no way to satisfy both
-  // requirements - the maximum 2D framebuffer size on the specific physical
-  // device, and the minimum swap chain size on the whole instance - fail to
-  // create until the surface becomes smaller).
-  VkExtent2D max_framebuffer_extent =
-      util::GetMax2DFramebufferExtent(vulkan_device->properties());
-  VkExtent2D image_extent;
-  image_extent.width =
-      std::min(std::max(std::min(width, max_framebuffer_extent.width),
-                        surface_capabilities.minImageExtent.width),
-               surface_capabilities.maxImageExtent.width);
-  image_extent.height =
-      std::min(std::max(std::min(height, max_framebuffer_extent.height),
-                        surface_capabilities.minImageExtent.height),
-               surface_capabilities.maxImageExtent.height);
-  if (!image_extent.width || !image_extent.height ||
-      image_extent.width > max_framebuffer_extent.width ||
-      image_extent.height > max_framebuffer_extent.height) {
-    return VK_NULL_HANDLE;
-  }
-
-  // Get the queue family for presentation.
+  // Surface capabilities may only be queried on a device that supports
+  // presentation to this surface.
   uint32_t queue_family_index_present = UINT32_MAX;
   const std::vector<VulkanDevice::QueueFamily>& queue_families =
       vulkan_device->queue_families();
@@ -1058,8 +1039,60 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
     }
   }
   if (queue_family_index_present == UINT32_MAX) {
+    if (wayland_scale) {
+      XELOGE(
+          "The selected Vulkan device cannot present to this Wayland "
+          "surface. Try another GPU or launch with GDK_BACKEND=x11.");
+    }
     // Not unusable though - may become presentable if the window (with the same
     // surface) moved to a different display, for instance.
+    return VK_NULL_HANDLE;
+  }
+
+  // Get surface capabilities.
+  VkSurfaceCapabilitiesKHR surface_capabilities;
+  if (ifn.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+          physical_device, surface, &surface_capabilities) != VK_SUCCESS) {
+    XELOGE("VulkanPresenter: Failed to get Vulkan surface capabilities");
+    // Some strange error, try again later.
+    return VK_NULL_HANDLE;
+  }
+
+  // First, check if the surface is not zero-area because in this case, the rest
+  // of the fields in theory may not be informative as the surface doesn't need
+  // to go to presentation anyway, thus there's no need to return real
+  // information, and ui_surface_unusable_out (from which it may not be possible
+  // to recover on certain platforms at all) may be set to true spuriously if
+  // any checks set it to true. VkSurfaceKHR may have zero-area bounds in some
+  // window state cases on Windows, for example. Also clamp the requested size
+  // to the maximum supported by the physical device as long as minImageExtent
+  // in the instance's WSI allows that (if not, there's no way to satisfy both
+  // requirements - the maximum 2D framebuffer size on the specific physical
+  // device, and the minimum swap chain size on the whole instance - fail to
+  // create until the surface becomes smaller).
+  VkExtent2D max_framebuffer_extent =
+      util::GetMax2DFramebufferExtent(vulkan_device->properties());
+  const auto& minimum = surface_capabilities.minImageExtent;
+  const auto& maximum = surface_capabilities.maxImageExtent;
+  const uint32_t max_width =
+      std::min(max_framebuffer_extent.width, maximum.width);
+  const uint32_t max_height =
+      std::min(max_framebuffer_extent.height, maximum.height);
+  VkExtent2D image_extent;
+  uint32_t buffer_scale = 0;
+  if (wayland_scale) {
+    buffer_scale = FitWaylandBufferScale(width, height, wayland_scale,
+                                         max_width, max_height);
+    image_extent.width = width / wayland_scale * buffer_scale;
+    image_extent.height = height / wayland_scale * buffer_scale;
+  } else {
+    image_extent.width = std::min(std::max(width, minimum.width), max_width);
+    image_extent.height =
+        std::min(std::max(height, minimum.height), max_height);
+  }
+  if (!image_extent.width || !image_extent.height ||
+      image_extent.width < minimum.width ||
+      image_extent.height < minimum.height) {
     return VK_NULL_HANDLE;
   }
 
@@ -1341,6 +1374,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
       uint32_t(swapchain_create_info.imageColorSpace),
       uint32_t(swapchain_create_info.presentMode));
 
+  wayland_scale = buffer_scale;
   present_queue_family_out = queue_family_index_present;
   image_format_out = swapchain_create_info.imageFormat;
   image_extent_out = swapchain_create_info.imageExtent;
